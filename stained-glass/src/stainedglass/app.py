@@ -512,7 +512,8 @@ class Window(QMainWindow):
         if self.bridge:
             self.poll_bridge()
             self.sync.poll()
-            if self.sync.error and self.sync.error != self.status.text():
+            if (self.adapter.state == "Stale" and self.sync.error
+                    and self.sync.error != self.status.text()):
                 self.notice(self.sync.error)
             self.update_state()
         if self.future and self.future.done():
@@ -592,6 +593,8 @@ class Window(QMainWindow):
                         self.sync.request = self.sync.job = None
                     continue
                 self.sync.invalidate(epoch)
+                if source == "refresh" and not self.sync.check_refresh_reply(epoch, event["request"]):
+                    continue
                 try:
                     data, ids = bridge.snapshot(event)
                 except FAILURES as error:
@@ -600,11 +603,10 @@ class Window(QMainWindow):
                     self.ticket += 1
                     self.notice(f"{error}. Save the intended drawing or recover a checkpoint.")
                     continue
-                if not bridge.confirm_epoch(epoch):
-                    continue
                 previous = self.adapter.capture
-                if not self.sync.snapshot(data, epoch, source=source, request_id=event["request"]):
-                    bridge.stale.set()
+                if not bridge.confirm_epoch(
+                    epoch, verify=lambda: self.sync.snapshot(data, epoch, source=source, request_id=event["request"]),
+                ):
                     continue
                 self.confirm_editor_change(data)
                 self.capabilities["Unsaved snapshot"] = "observed available"

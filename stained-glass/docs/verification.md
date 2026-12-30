@@ -9,7 +9,8 @@ The automated verification ran on Linux x86-64 with Python 3.12.14, PySide6 6.12
 | Independent fixture checker | Passed. Two SVGs, nine placements and the pair's 4/6 baseline result |
 | Dependency consistency | Passed |
 | Reviewed PR baseline | 19 passed before the fixes. Five new targeted regressions reproduced the review findings |
-| Corrected automated suite | 65 passed, including existing design workflows and new offscreen Qt integration |
+| Synchronization and recovery baseline | 65 passed before the timeout follow-up |
+| Current automated suite | 77 passed, including 12 new timeout and supersession cases |
 | Qt launch and interaction | Passed offscreen. Tested at 420 and 740 logical pixels. The suite exercised selection, material changes, a fresh derived draft, publication and restart |
 | Isolated Linux Inkscape CLI | Version and saved fixture readback passed. `--query-all` returned five rows. The four extension action IDs and `document-save` were absent from the headless action listing |
 | Reference data protection | Passed. The importer reads SQLite in read-only mode. Loading twice retains the edits and record counts |
@@ -45,6 +46,14 @@ The saved-file workflow is verified offscreen. The companion can display a disti
 | Managed identity | A different SVG at the same path could be accepted | Require the correct document and expected session, retain good captures, block affected writes and offer a separate recovery draft | Wrong IDs and missing markers, stale generation, partial reads, denied publication/checkpoint and recovery | Windows Save As and atomic replacement untested |
 | Stroke-only contours | Fill-free cuts disappeared from inspection | Show closed stroke-only shapes for review, preserve registered glass and keep unapproved shapes out of manufacturing totals | Primitives, curved and compound paths, style inheritance, hidden cases and Qt approval followed by material assignment | Native editing untested |
 | Checkpoints | Periodic recovery was absent | Write transactional checkpoints for changed verified content, with typed history, optional retention and explicit fallback | Fake-clock UI lifecycle, material and geometry changes, viewport deduplication, restart, migration, rollback and corruption | Offscreen SQLite/Qt evidence. Native Windows crash and recovery walkthrough pending |
+
+### Automatic snapshot timeout follow-up
+
+At commit `530d164`, both coordinator regressions failed because a reply after or exactly at the deadline discarded the request while leaving the state at **Refreshing**. The offscreen Qt replay reproduced the stuck state and a separate stale-flag regression after a newer manual snapshot.
+
+The corrected coordinator and diagnostic probe use the same expiration path for polling and matching replies. A current reply at the deadline transitions to **Stale**, retains the last verified capture and directs the user to save in Inkscape. A reply just before the deadline can become authoritative. Obsolete replies preserve a newer refresh or verified manual capture, with regression coverage for both reply-first and poll-first ordering. The Qt replay also keeps the listener alive with heartbeats, processes a subsequent save, recomputes the manufacturing report and writes a checkpoint for the saved SVG.
+
+The final run passed 15 synchronization tests, 15 offscreen Qt tests and all 77 tests together. The dependency check, independent fixture check and offscreen launch smoke also passed. These tests use simulated event timing and replayed editor messages. Actual Windows 11 and Inkscape 1.5 alpha timing remains unverified.
 
 ### Recovery migration and settings
 

@@ -511,3 +511,116 @@ def test_authenticated_live_identity_mismatch_blocks_writes(application, tmp_pat
     window.manual_sync()
     assert window.adapter.state == "On save"
     window.close()
+
+
+@pytest.mark.parametrize("reply_case", ["timeout", "manual-superseded", "invalid-after-manual"])
+def test_expired_editor_reply_preserves_capture_and_saved_recovery(application, tmp_path, reply_case):
+    import base64
+    from concurrent.futures import Future
+    import uuid
+
+    from stainedglass.design import stamp
+    from stainedglass.editor import Bridge, write_copy
+    from stainedglass.helpers.wire import digest
+    from test_design import resized
+
+    manual_before_deadline = reply_case != "timeout"
+    now = [0.]
+    window = Window(tmp_path / "workspace", clock=lambda: now[0])
+    window.tick.stop()
+    _, pair = import_examples(window.store, FIXTURES)
+    session = "pair-editor"
+    original = stamp(window.store.recover(pair)["data"], pair, session)
+    changed = resized(original)
+    path = write_copy(window.store.directory / "managed-pair.svg", original)
+    bridge = window.bridge = Bridge(session, pair, clock=lambda: now[0])
+    requests = []
+
+    def dispatch(request):
+        requests.append(request)
+        job = Future()
+        job.set_result(None)
+        return job
+
+    window.editor_dispatch = dispatch
+    window.activate(pair, path, keep_bridge=True)
+    sequences = {}
+
+    def send(op, payload=None, *, stream="listener", request=None, data=original):
+        sequences[stream] = sequences.get(stream, 0) + 1
+        assert bridge.accept(dict(
+            version=1, session=session, document=pair, token=bridge.token, op=op,
+            stream=stream, request=request or str(uuid.uuid4()), sequence=sequences[stream],
+            base=digest(data), payload=payload,
+        ))["ok"]
+
+    def snapshot(data, source, *, stream="listener", request=None, invalid_digest=False):
+        send("snapshot", dict(svg=base64.b64encode(data).decode(), selection=[], source=source),
+             stream=stream, request=request, data=b"invalid" if invalid_digest else data)
+
+    def pump_until(predicate):
+        def poll_then_check():
+            if not window.closed:
+                window.poll()
+            return predicate()
+
+        wait_for(application, poll_then_check)
+
+    try:
+        snapshot(original, "listen")
+        window.poll()
+        assert window.adapter.state == "Live"
+        send("invalidate", "attribute_change")
+        window.poll()
+        now[0] = .31
+        window.poll()
+        assert window.freshness.text().startswith("Refreshing")
+        request_id, = requests
+        expires = window.sync.request.expires
+        if manual_before_deadline:
+            snapshot(changed, "snapshot", stream="manual")
+            window.poll()
+            assert window.adapter.capture.data == changed
+
+        previous, verified = window.adapter.capture, window.adapter.last_verified
+        now[0] = expires + .01
+        snapshot(original if manual_before_deadline else changed, "refresh",
+                 stream="refresh", request=request_id, invalid_digest=reply_case == "invalid-after-manual")
+        window.poll()
+        expected_state = "Live" if manual_before_deadline else "Stale"
+        assert window.freshness.text().startswith(expected_state)
+        assert window.adapter.capture is previous and window.adapter.last_verified == verified
+        assert window.sync.request is None and window.sync.deadline is None
+        if manual_before_deadline:
+            assert not bridge.stale.is_set()
+            assert window.verified() == changed
+        else:
+            assert bridge.stale.is_set()
+            assert window.status.text() == "Automatic snapshot returned no verified SVG. Save in Inkscape."
+
+        for _ in range(10):
+            now[0] += 2.
+            send("heartbeat")
+            window.poll()
+        assert window.adapter.state == expected_state and requests == [request_id]
+        assert window.adapter.capture is previous
+
+        if not manual_before_deadline:
+            path.write_bytes(changed)
+            window.sync_file()
+            assert window.freshness.text().startswith("On save")
+            assert window.adapter.capture is window.adapter.saved_capture
+            assert window.adapter.capture.data == changed and window.adapter.live_capture is previous
+            now[0] += .31
+            pump_until(lambda: window.report is not None and window.report_ticket == window.ticket)
+            assert window.report.counts["manufacturing"] == 3
+            now[0] = 30.
+            send("heartbeat")
+            pump_until(lambda: window.store.recover(pair)["kind"] == "Automatic")
+            assert window.store.recover(pair)["data"] == changed
+            window.poll()
+            assert window.adapter.state == "On save"
+            assert window.status.text() != window.sync.error
+    finally:
+        window.close()
+        pump_until(lambda: window.closed)

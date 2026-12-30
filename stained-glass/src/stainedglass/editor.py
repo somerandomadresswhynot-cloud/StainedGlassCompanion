@@ -280,9 +280,10 @@ class Bridge:
         self.pending.clear()
         self.stale.set()
 
-    def confirm_epoch(self, epoch):
+    def confirm_epoch(self, epoch, *, verify=None):
+        """Only clear the stale flag for a capture accepted in the current epoch."""
         with self.lock:
-            if epoch != self.epoch:
+            if epoch != self.epoch or (verify is not None and not verify()):
                 return False
             self.identity_error = ""
             self.stale.clear()

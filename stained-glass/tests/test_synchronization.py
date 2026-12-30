@@ -1,5 +1,7 @@
 from concurrent.futures import Future
 
+import pytest
+
 from stainedglass.design import blank, stamp
 from stainedglass.editor import FileAdapter, write_copy
 from stainedglass.geometry import xml
@@ -144,3 +146,125 @@ def test_gdbus_describe_parses_real_nested_result_and_requires_enabled_signature
     assert native.signature() == "a{ss}"
     monkeypatch.setattr(native, "call", lambda *_: "((false, signature 'a{ss}', @av []),)")
     assert native.signature() is None
+
+
+def dispatch_first_refresh(sync, now, requests):
+    sync.invalidate(1)
+    now[0] = .31
+    sync.poll()
+    request_id, job = requests[0]
+    job.set_result(None)
+    assert sync.adapter.state == "Refreshing"
+    assert sync.request.expires == pytest.approx(5.31)
+    return request_id, sync.request.expires
+
+
+@pytest.mark.parametrize("delay", [.01, 0], ids=["late", "at-deadline"])
+def test_expired_reply_before_poll_transitions_to_stale(tmp_path, delay):
+    sync, now, requests, original = controlled(tmp_path)
+    request_id, expires = dispatch_first_refresh(sync, now, requests)
+    capture = sync.adapter.capture
+    generation = sync.adapter.generation
+    last_verified = sync.adapter.last_verified
+    late = stamp(xml(blank(100, 80)), "draft", "session")
+
+    now[0] = expires + delay
+    assert not sync.snapshot(late, 1, source="refresh", request_id=request_id)
+    assert sync.adapter.state == "Stale"
+    assert sync.request is None and sync.job is None and sync.deadline is None
+    assert sync.failed and sync.error == "Automatic snapshot returned no verified SVG. Save in Inkscape."
+    assert sync.adapter.capture is capture and capture.data == original
+    assert sync.adapter.generation == generation
+    assert sync.adapter.last_verified == last_verified
+
+    for _ in range(100):
+        now[0] += 1
+        sync.poll()
+    assert len(requests) == 1 and sync.adapter.state == "Stale"
+
+
+def test_reply_just_before_expiration_is_authoritative(tmp_path):
+    sync, now, requests, _ = controlled(tmp_path)
+    request_id, expires = dispatch_first_refresh(sync, now, requests)
+    updated = stamp(xml(blank(100, 80)), "draft", "session")
+
+    now[0] = expires - .001
+    assert sync.snapshot(updated, 1, source="refresh", request_id=request_id)
+    assert sync.adapter.state == "Live" and sync.adapter.capture.data == updated
+    assert sync.request is None and sync.job is None and sync.deadline is None
+    assert sync.can_dispatch and not sync.error
+
+
+@pytest.mark.parametrize("reply_first", [True, False], ids=["reply-first", "poll-first"])
+def test_expired_reply_superseded_by_edit_preserves_new_refresh(tmp_path, reply_first):
+    sync, now, requests, original = controlled(tmp_path)
+    request_id, expires = dispatch_first_refresh(sync, now, requests)
+    now[0] += .1
+    sync.invalidate(2)
+    deadline = sync.deadline
+    old = stamp(xml(blank(100, 80)), "draft", "session")
+
+    now[0] = expires + .01
+    if not reply_first:
+        sync.poll()
+    assert not sync.snapshot(old, 1, source="refresh", request_id=request_id)
+    assert sync.adapter.capture.data == original
+    assert sync.adapter.state == "Refresh pending"
+    assert sync.deadline == deadline and sync.can_dispatch and not sync.error
+
+    sync.poll()
+    new_request, job = requests[1]
+    job.set_result(None)
+    updated = stamp(xml(blank(120, 95)), "draft", "session")
+    assert sync.snapshot(updated, 2, source="refresh", request_id=new_request)
+    assert sync.adapter.state == "Live" and sync.adapter.capture.data == updated
+
+
+@pytest.mark.parametrize("reply_first", [True, False], ids=["reply-first", "poll-first"])
+def test_expired_reply_superseded_by_manual_capture_preserves_freshness(tmp_path, reply_first):
+    sync, now, requests, original = controlled(tmp_path)
+    request_id, expires = dispatch_first_refresh(sync, now, requests)
+    manual = stamp(xml(blank(120, 95)), "draft", "session")
+    assert sync.snapshot(manual, 1, source="snapshot", request_id="manual")
+    capture, last_verified = sync.adapter.capture, sync.adapter.last_verified
+
+    now[0] = expires + .01
+    if not reply_first:
+        sync.poll()
+    assert not sync.snapshot(original, 1, source="refresh", request_id=request_id)
+    assert sync.adapter.state == "Live" and sync.adapter.capture is capture
+    assert capture.data == manual and sync.adapter.last_verified == last_verified
+    assert sync.request is None and sync.job is None and sync.deadline is None
+    assert sync.can_dispatch and not sync.error
+
+
+def test_disconnected_session_ignores_delayed_refresh_reply(tmp_path):
+    sync, now, requests, original = controlled(tmp_path)
+    request_id, expires = dispatch_first_refresh(sync, now, requests)
+    sync.disconnected()
+    capture, state = sync.adapter.capture, sync.adapter.state
+
+    now[0] = expires + .01
+    assert not sync.snapshot(original, 1, source="refresh", request_id=request_id)
+    sync.poll()
+    assert not sync.connected and not sync.failed and not sync.error
+    assert sync.adapter.capture is capture and sync.adapter.state == state
+    assert len(requests) == 1
+
+
+def test_saved_capture_recovers_after_expired_reply(tmp_path):
+    sync, now, requests, original = controlled(tmp_path)
+    request_id, expires = dispatch_first_refresh(sync, now, requests)
+    now[0] = expires + .01
+    assert not sync.snapshot(original, 1, source="refresh", request_id=request_id)
+    assert sync.adapter.state == "Stale"
+
+    saved = stamp(xml(blank(180, 95)), "draft", "session")
+    previous_live = sync.adapter.live_capture
+    sync.adapter.path.write_bytes(saved)
+    capture = sync.adapter.sync()
+    assert capture is sync.adapter.saved_capture and capture.data == saved
+    assert sync.adapter.state == "On save"
+    assert sync.adapter.live_capture is previous_live
+    sync.poll()
+    assert len(requests) == 1

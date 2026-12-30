@@ -143,36 +143,37 @@ def observe(args, environment, sample, session, document, report):
             if message:
                 operation, payload, epoch = message["op"], message["payload"], message["epoch"]
                 if operation in {"snapshot", "piece_actions"}:
+                    source = payload.get("source", "snapshot") if isinstance(payload, dict) else ""
                     sync.invalidate(epoch)
-                    try:
-                        data, selected = bridge.snapshot(message)
-                    except (ValueError, TypeError, KeyError):
-                        caps["Unsaved snapshot"] = "fail"
-                        record(report, started, "snapshot verification failed")
-                    else:
-                        source = payload.get("source", "snapshot")
-                        if bridge.confirm_epoch(epoch) and sync.snapshot(
-                            data, epoch, source=source, request_id=message["request"],
-                        ):
-                            caps["Launch"] = caps["Unsaved snapshot"] = "pass"
-                            record(report, started, "verified snapshot", source=source, selected=len(selected))
-                            if source == "listen":
-                                if linked and caps["Disconnect"] == "pass":
-                                    caps["Reconnect"] = "pass"
-                                linked = True
-                                if native and not signatures:
-                                    # Avoid competing with the first dispatch in the same pool.
-                                    signatures = workers.submit(signature_table, native)
-                            elif sync.connected:
-                                caps["Snapshot while listening"] = "pass"
-                            if source == "refresh":
-                                caps["Automatic readback"] = "pass"
-                            if last_edit is not None:
-                                latencies.append(round((time.monotonic() - last_edit) * 1000, 1))
-                                last_edit = None
-                            fingerprint = content_digest(data)
-                            if not snapshots or snapshots[-1] != fingerprint:
-                                snapshots.append(fingerprint)
+                    if source != "refresh" or sync.check_refresh_reply(epoch, message["request"]):
+                        try:
+                            data, selected = bridge.snapshot(message)
+                        except (ValueError, TypeError, KeyError):
+                            caps["Unsaved snapshot"] = "fail"
+                            record(report, started, "snapshot verification failed")
+                        else:
+                            if bridge.confirm_epoch(
+                                epoch, verify=lambda: sync.snapshot(data, epoch, source=source, request_id=message["request"]),
+                            ):
+                                caps["Launch"] = caps["Unsaved snapshot"] = "pass"
+                                record(report, started, "verified snapshot", source=source, selected=len(selected))
+                                if source == "listen":
+                                    if linked and caps["Disconnect"] == "pass":
+                                        caps["Reconnect"] = "pass"
+                                    linked = True
+                                    if native and not signatures:
+                                        # Avoid competing with the first dispatch in the same pool.
+                                        signatures = workers.submit(signature_table, native)
+                                elif sync.connected:
+                                    caps["Snapshot while listening"] = "pass"
+                                if source == "refresh":
+                                    caps["Automatic readback"] = "pass"
+                                if last_edit is not None:
+                                    latencies.append(round((time.monotonic() - last_edit) * 1000, 1))
+                                    last_edit = None
+                                fingerprint = content_digest(data)
+                                if not snapshots or snapshots[-1] != fingerprint:
+                                    snapshots.append(fingerprint)
                 elif operation == "selection":
                     caps["Selection"] = "pass"
                     record(report, started, "selection", selected=len(bridge.selection(payload)))
