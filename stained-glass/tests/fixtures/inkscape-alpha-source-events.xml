@@ -1,0 +1,11 @@
+<event type="updateSelection"><selObj id="wing"/></event>
+<event type="updateSelection"/>
+<event type="updateSelection"><selObj id="wing"/><selObj id="corps-é"/></event>
+<event type="attribute_change" element-id="wing" attribute-name="fill" old-value="#ffffff" new-value="#000000"/>
+<event type="add" parent="layer"><svg:path id="wing" d="M0 0H22V10H0Z"/></event>
+<event type="delete" parent="layer" child="wing"/>
+<event type="content_change" element-id="title" old-content="Old" new-content="New"/>
+<event type="order_change" element-id="layer" child="wing" old-ref="body" new-ref="tail"/>
+<event type="element_name_change" element-id="wing" old-name="svg:rect" new-name="svg:path"/>
+<event type="updateSelection"><selObj id="wing"/></event>
+<event type="updateSelection"><selObj id="wing"/></event>

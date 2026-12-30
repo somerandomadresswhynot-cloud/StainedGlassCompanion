@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<inkscape-extension xmlns="http://www.inkscape.org/namespace/inkscape/extension">
+  <name>Read-only snapshot (diagnostic)</name>
+  <id>org.stainedglass.refresh</id>
+  <param name="mode" type="string" gui-hidden="true">refresh</param>
+  <param name="request" type="string" gui-hidden="true"/>
+  <effect needs-live-preview="false" implements-custom-gui="true" pipe-diffs="true">
+    <object-type>all</object-type>
+    <effects-menu hidden="true"/>
+  </effect>
+  <script><command location="inx" interpreter="python">bridge.py</command></script>
+</inkscape-extension>

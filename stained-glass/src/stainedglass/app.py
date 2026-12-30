@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 from . import __version__
 from .analysis import analyze, material_reason
 from .catalogue import Catalogue, connect, uid
+from .checkpoints import CheckpointSchedule, INTERVAL, content_digest
 from .design import (
     blank, blank_document, exchange_svg, insertion, module_svg, pin_cut, register_cut, repair_ids,
     selected_nodes, set_edges, set_material, stamp, write_inherited_colour,
@@ -32,6 +33,8 @@ from .editor import Bridge, CAPABILITIES, FileAdapter, Schedule, isolated_profil
 from .examples import fixture_directory, import_examples
 from .geometry import EXACT, INK, compare, meta, parse_svg, safe_editor_copy, scan, svg, xml
 from .helpers.wire import digest
+from .native_snapshots import NativeSnapshots
+from .synchronization import Synchronizer
 
 ROLE = Qt.ItemDataRole.UserRole
 FAILURES = (ValueError, OSError, sqlite3.Error, KeyError, TypeError)
@@ -98,8 +101,19 @@ def background_report(directory, data, draft):
         store.db.close()
 
 
+def write_automatic_checkpoint(directory, draft, data, retain, explicit_marker):
+    store = Catalogue.__new__(Catalogue)
+    store.db = connect(directory / "catalogue.sqlite3")
+    try:
+        with store.transaction():
+            row, written = store.checkpoint_if_changed(draft, data, retain=retain, explicit_marker=explicit_marker)
+        return written
+    finally:
+        store.db.close()
+
+
 class Window(QMainWindow):
-    def __init__(self, workspace, editor=None):
+    def __init__(self, workspace, editor=None, *, clock=time.monotonic, automatic_snapshots=False):
         super().__init__()
         self.setWindowTitle("Stained Glass Companion")
         self.resize(420, 730)
@@ -108,6 +122,28 @@ class Window(QMainWindow):
         self.editor = editor
         self.editor_version = "Not observed"
         self.live_changes = {}
+        self.clock = clock
+        self.sync = None
+        self.editor_selection = ()
+        self.editor_dispatch = None
+        self.auto_snapshots = automatic_snapshots
+        self.native_bus = None
+        self.native_pool = ThreadPoolExecutor(max_workers=1)
+        self.launch_job = None
+        self.checkpoint_schedule = CheckpointSchedule(
+            float(self.store.setting("checkpoint.interval") or INTERVAL), clock,
+        )
+        self.checkpoint_pool = ThreadPoolExecutor(max_workers=1)
+        self.checkpoint_jobs = {}
+        self.checkpoint_error = ""
+        self.closing = False
+        self.closed = False
+        self.skip_final_checkpoint = False
+        self.checkpoint_record = None
+        self.fingerprint_cache = None
+        self.checkpoint_digest_cache = None
+        self.recovery_notice_key = None
+        self.recovery_offer = None
         self.capabilities = dict.fromkeys(CAPABILITIES, "unknown")
         self.adapter = self.bridge = self.draft = self.report = self.future = None
         self.ticket = 0
@@ -115,7 +151,7 @@ class Window(QMainWindow):
         self.report_ticket = None
         self.started = time.monotonic()
         self.pool = ThreadPoolExecutor(max_workers=1)
-        self.schedule = Schedule()
+        self.schedule = Schedule(clock)
         self.ready_views = set()
         self.schedule.intervals = dict(Schedule.intervals)
         for name in self.schedule.intervals:
@@ -125,7 +161,7 @@ class Window(QMainWindow):
         self.watch = QFileSystemWatcher(self)
         self.watch.fileChanged.connect(self.saved_event)
         self.watch.directoryChanged.connect(self.saved_event)
-        self.file_timer = QTimer(self, singleShot=True, interval=300)
+        self.file_timer = QTimer(self, singleShot=True, interval=120)
         self.file_timer.timeout.connect(self.sync_file)
         self.tick = QTimer(self, interval=60)
         self.tick.timeout.connect(self.poll)
@@ -138,7 +174,17 @@ class Window(QMainWindow):
         current = self.store.setting("last_draft")
         path = self.store.setting("last_file")
         if current and path and Path(path).is_file():
-            self.activate(current, Path(path))
+            session = self.store.setting("last_session")
+            if session is None:
+                # Version 1 used editor/<session UUID>/<working SVG>.
+                relative = Path(path).absolute().is_relative_to(self.store.directory.absolute() / "editor")
+                session = Path(path).parent.name if relative else None
+            self.activate(current, Path(path), session=session or None)
+            if self.adapter.capture and self.checkpoint_record:
+                fingerprint = self.capture_fingerprint()
+                if fingerprint != self.checkpoint_fingerprint():
+                    self.recovery_offer = fingerprint
+                    self.update_recovery_status()
         elif current:
             self.notice("Working copy unavailable. Recover a checkpoint from History.")
 
@@ -162,7 +208,7 @@ class Window(QMainWindow):
             menu.addAction(action)
             if label == "Open SVG copy…":
                 action.setShortcut("Ctrl+O")
-            elif label == "Sync":
+            elif label == "Sync saved file":
                 action.setShortcut("Ctrl+R")
 
     def build(self):
@@ -180,8 +226,9 @@ class Window(QMainWindow):
         self.menu_items(items, [
             ("New mm drawing…", self.new_drawing), ("Open SVG copy…", self.open_drawing),
             ("Load examples…", self.load_examples), ("Launch isolated Inkscape…", self.launch_editor),
-            ("Editor capabilities", self.show_capabilities), ("Sync", self.manual_sync),
-            ("Save as derived draft…", self.save_derived), ("Backup workspace…", self.backup),
+            ("Editor capabilities", self.show_capabilities), ("Sync saved file", self.manual_sync),
+            ("Save as derived draft…", self.save_derived), ("Recover current draft…", self.recover_current),
+            ("Checkpoint settings…", self.checkpoint_settings), ("Backup workspace…", self.backup),
             ("Export feedback timeline…", self.feedback_export),
         ])
         menu.setMenu(items)
@@ -192,6 +239,11 @@ class Window(QMainWindow):
         self.freshness.setWordWrap(True)
         self.freshness.setObjectName("subtitle")
         body.addWidget(self.freshness)
+        self.recovery_status = QLabel("No active draft")
+        self.recovery_status.setObjectName("subtitle")
+        self.recovery_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.recovery_status.setWordWrap(True)
+        body.addWidget(self.recovery_status)
         controls = QHBoxLayout()
         self.button("Sync", self.manual_sync, controls)
         self.button("Feedback…", self.feedback, controls)
@@ -332,28 +384,41 @@ class Window(QMainWindow):
     def confirm(self, title, text):
         return QMessageBox.question(self, title, text) == QMessageBox.StandardButton.Yes
 
-    def add_draft(self, name, data, baseline=None, entity=None, profile=None):
+    def add_draft(self, name, data, baseline=None, entity=None, profile=None, *, kind="Opened"):
         with self.store.transaction():
-            draft = self.store.open_draft(name, data, baseline, entity, profile)
+            draft = self.store.open_draft(name, data, baseline, entity, profile, kind=kind)
             path = blank_document(self.store.directory / "working", stamp(data, draft))
         self.activate(draft, path)
         return draft
 
-    def activate(self, draft, path, *, keep_bridge=False):
+    def activate(self, draft, path, *, keep_bridge=False, session=None):
+        if not keep_bridge:
+            self.maybe_checkpoint(final=True)
         if not keep_bridge:
             self.detach()
+        elif not self.bridge or self.bridge.document != draft:
+            raise ValueError("The editor session is bound to a different draft")
+        self.file_timer.stop()
         self.draft = draft
-        self.adapter = FileAdapter(draft, path)
-        self.report = None
-        self.report_key = None
-        self.report_ticket = None
+        self.adapter = FileAdapter(draft, path, self.clock, session=self.bridge.session if keep_bridge else session)
+        self.sync = Synchronizer(self.adapter, clock=self.clock, quiet=self.schedule.intervals["checks"],
+                                 dispatch=self.editor_dispatch if keep_bridge else None)
+        self.editor_selection = ()
+        self.report = self.report_key = self.report_ticket = self.scheduled_key = None
         self.ticket += 1
+        self.schedule.pending.clear()
         self.pieces.clear()
         self.issues.clear()
         self.metrics.clear()
         self.title.setText(self.store.one("SELECT name FROM draft WHERE id=?", (draft,))[0])
-        self.store.set_setting("last_draft", draft)
-        self.store.set_setting("last_file", str(path))
+        with self.store.transaction():
+            self.store.set_setting("last_draft", draft)
+            self.store.set_setting("last_file", str(Path(path).absolute()))
+            self.store.set_setting("last_session", self.adapter.session or "")
+        self.checkpoint_record, skipped = self.store.recovery_point(draft, missing_ok=True)
+        self.checkpoint_error = f"{skipped} invalid checkpoint(s). Review recovery in Drawing." if skipped else ""
+        self.recovery_offer = None
+        self.checkpoint_schedule.reset()
         self.reattach_watch(reset=True)
         self.sync_file()
         self.refresh_history()
@@ -362,6 +427,10 @@ class Window(QMainWindow):
         if self.bridge:
             self.bridge.close()
             self.bridge = None
+        self.editor_dispatch = None
+        if self.native_bus:
+            self.native_bus.close()
+            self.native_bus = None
 
     def reattach_watch(self, reset=False):
         if reset:
@@ -379,61 +448,81 @@ class Window(QMainWindow):
     def saved_event(self, path):
         self.file_timer.start()
 
-    def sync_file(self):
+    def sync_file(self, *, choose_saved=False):
         if not self.adapter:
             return
         self.reattach_watch()
-        # A manual effect can provide newer unsaved content than filesystem events.
-        if self.bridge and self.adapter.state in {"Live", "Stale"}:
-            self.notice("Editor session active. Use Sync drawing in Inkscape for unsaved readback.")
-            return
-        capture = self.adapter.sync()
+        previous = self.adapter.state
+        capture = self.adapter.sync(choose_saved=choose_saved)
         if capture is None:
-            self.ticket += 1
-            self.notice("Keep the last good report. Save the full SVG, then Sync or restore a checkpoint.")
-        elif capture.hash != self.report_key:
+            if previous != "Conflict":
+                self.ticket += 1
+                self.scheduled_key = None
+            self.notice(f"{self.adapter.error}. Restore a checkpoint or open the file explicitly as a new draft.")
+        elif self.adapter.state in {"On save", "Live"} and (
+            capture.hash != self.scheduled_key or previous == "Conflict"
+        ):
             self.queue_report()
         self.update_state()
 
     def manual_sync(self):
         if not self.adapter:
             raise ValueError("Open a drawing first")
-        changed_state = self.adapter.state != "On save"
-        self.adapter.state = "On save"
+        self.file_timer.stop()
         if self.bridge:
-            self.bridge.stale.set()
-        self.sync_file()
-        if changed_state and self.adapter.state == "On save" and self.report_ticket != self.ticket:
-            self.queue_report()
-        self.update_state()
+            with self.bridge.lock:
+                self.bridge.invalidate()
+                self.bridge.identity_error = ""
+            self.sync.invalidate(self.bridge.epoch)
+            self.sync.deadline = None
+        self.scheduled_key = None
+        self.recovery_offer = None
+        self.sync_file(choose_saved=True)
 
     def update_state(self):
         if self.adapter:
             capture = self.adapter.capture
-            if capture:
+            if capture and self.adapter.last_verified:
                 observed = datetime.fromtimestamp(self.adapter.last_verified).strftime("%H:%M:%S")
-                detail = f"capture {capture.generation} · verified {observed}"
+                source = "live SVG" if capture is self.adapter.live_capture and self.adapter.state != "On save" else "saved SVG"
+                detail = f"{source} · verified {observed}"
+                if (self.adapter.state == "Live" and self.adapter.saved_capture
+                        and self.adapter.saved_capture.hash != capture.hash):
+                    detail += " · saved copy separate"
             else:
                 detail = "waiting for a complete drawing"
             self.freshness.setText(f"{self.adapter.state}  ·  {detail}")
             self.freshness.setToolTip(str(self.adapter.path))
+            self.update_recovery_status()
 
     def queue_report(self):
         self.ticket += 1
+        self.scheduled_key = self.adapter.capture.hash if self.adapter and self.adapter.capture else None
         self.schedule.invalidate()
         self.ready_views.clear()
         self.notice("Checking the drawing…")
 
     def poll(self):
+        self.finish_checkpoints()
+        self.finish_editor_launch()
+        if self.closing:
+            if not self.checkpoint_jobs:
+                self.close()
+            return
         if self.bridge:
             self.poll_bridge()
+            self.sync.poll()
+            if self.sync.error and self.sync.error != self.status.text():
+                self.notice(self.sync.error)
+            self.update_state()
         if self.future and self.future.done():
             job, token, key = self.future, self.future_ticket, self.future_key
             self.future = None
             try:
                 report = job.result()
             except FAILURES as error:
-                self.notice(f"Analysis failed. {error}")
+                if token == self.ticket:
+                    self.notice(f"Analysis failed. {error}")
             else:
                 if token == self.ticket and self.adapter and self.adapter.state in {"On save", "Live"}:
                     self.show_report(report, key)
@@ -445,55 +534,112 @@ class Window(QMainWindow):
             self.show_report_details(self.report)
         if "checks" in ready and self.adapter and self.adapter.capture:
             if self.future:
-                self.schedule.pending["checks"] = time.monotonic() + .06
+                self.schedule.pending["checks"] = self.clock() + .06
             elif self.adapter.state in {"On save", "Live"}:
                 capture = self.adapter.capture
                 self.future_ticket, self.future_key = self.ticket, capture.hash
                 self.future = self.pool.submit(background_report, self.store.directory, capture.data, self.draft)
+        self.maybe_checkpoint()
 
     def poll_bridge(self):
         import queue
 
-        if self.bridge.stale.is_set() and self.adapter.state == "Live":
-            self.adapter.state = "Stale"
+        bridge = self.bridge
+        if bridge.expire_listener():
+            self.sync.invalidate(bridge.epoch)
+            self.sync.disconnected()
+            self.select_editor_ids(())
             self.ticket += 1
+            self.scheduled_key = None
+            self.notice("Listener stopped responding. Saved files still refresh automatically.")
+            if self.adapter.state == "On save":
+                self.queue_report()
+        invalidated = False
         while True:
             try:
-                event = self.bridge.events.get_nowait()
+                event = bridge.events.get_nowait()
             except queue.Empty:
                 break
-            op = event["op"]
-            if op in {"snapshot", "piece_actions"}:
+            op, epoch = event["op"], event["epoch"]
+            if op in {"invalidate", "resync", "disconnect"}:
+                self.sync.invalidate(epoch)
+                invalidated = True
+                if op == "disconnect":
+                    self.sync.disconnected()
+                    self.select_editor_ids(())
+                    if self.adapter.state == "On save":
+                        self.queue_report()
+                    self.notice("Listener disconnected. Saved files still refresh automatically.")
+                else:
+                    self.capabilities["Live events"] = "observed available"
+                    self.notice("Drawing changed. Save in Inkscape for automatic saved-file readback."
+                                if not self.sync.can_dispatch else "Waiting for a fresh editor SVG…")
+            elif op == "selection":
                 try:
-                    data, ids = self.bridge.snapshot(event)
-                except FAILURES:
-                    self.adapter.state = "Conflict"
-                    self.ticket += 1
+                    ids = bridge.selection(event["payload"])
+                except ValueError:
+                    with bridge.lock:
+                        bridge.invalidate()
                     continue
-                self.bridge.stale.clear()
+                self.capabilities["Selection"] = "observed available"
+                self.select_editor_ids(ids)
+            elif op in {"snapshot", "piece_actions"}:
+                source = event["payload"].get("source", "snapshot") if isinstance(event["payload"], dict) else ""
+                if source == "refresh" and (not self.sync.request or event["request"] != self.sync.request.id):
+                    continue
+                if epoch != bridge.epoch:
+                    if source == "refresh" and self.sync.request and event["request"] == self.sync.request.id:
+                        self.sync.request = self.sync.job = None
+                    continue
+                self.sync.invalidate(epoch)
+                try:
+                    data, ids = bridge.snapshot(event)
+                except FAILURES as error:
+                    self.adapter.state, self.adapter.error = "Conflict", str(error)
+                    self.scheduled_key = None
+                    self.ticket += 1
+                    self.notice(f"{error}. Save the intended drawing or recover a checkpoint.")
+                    continue
+                if not bridge.confirm_epoch(epoch):
+                    continue
+                previous = self.adapter.capture
+                if not self.sync.snapshot(data, epoch, source=source, request_id=event["request"]):
+                    bridge.stale.set()
+                    continue
                 self.confirm_editor_change(data)
-                self.adapter.observe(data)
-                self.adapter.state = "Live"
                 self.capabilities["Unsaved snapshot"] = "observed available"
-                self.editor_selection = tuple(ids)
-                self.queue_report()
+                if bridge.listener is not None:
+                    self.sync.connected = True
+                if source == "refresh":
+                    self.capabilities["Automatic snapshot"] = "verified response observed"
+                if source in {"listen", "piece_actions"} or not self.sync.connected:
+                    self.select_editor_ids(ids)
+                if invalidated or previous != self.adapter.capture or self.report_ticket != self.ticket:
+                    self.queue_report()
+                invalidated = False
                 if op == "piece_actions":
                     self.tabs.setCurrentIndex(1)
                     self.showNormal()
                     self.raise_()
                     self.activateWindow()
-            elif op == "invalidate":
-                self.capabilities["Live events"] = "observed available"
-                self.adapter.state = "Stale"
-                self.ticket += 1
-                self.select_editor_ids(())
-                self.notice("Use Inkscape Extensions → Stained Glass → Sync drawing for verified readback.")
-            elif op == "selection" and self.adapter.state == "Live":
-                self.capabilities["Selection"] = "observed available"
-                self.select_editor_ids(event["payload"])
+        if bridge.epoch > self.sync.epoch:
+            self.sync.invalidate(bridge.epoch)
+            invalidated = True
+            self.select_editor_ids(())
+            self.notice("Editor events were lost. Waiting for a verified SVG.")
+        if bridge.identity_error:
+            if self.adapter.state != "Conflict":
+                invalidated = True
+            self.adapter.state, self.adapter.error = "Conflict", bridge.identity_error
+            self.select_editor_ids(())
+            self.notice(f"{bridge.identity_error}. Sync the saved file or recover a checkpoint.")
+        if invalidated and self.adapter.state != "On save":
+            self.ticket += 1
+            self.scheduled_key = None
         self.update_state()
 
     def select_editor_ids(self, ids):
+        self.editor_selection = tuple(ids)
         selected = {row.target for row in self.report.rows if row.piece.xml_id in ids} if self.report else set()
         self.select_targets(selected, jump=False)
 
@@ -521,22 +667,26 @@ class Window(QMainWindow):
         self.refresh_assets()
 
     def open_checkpoint(self, draft):
-        data = self.store.recover(draft)["data"]
-        path = blank_document(self.store.directory / "working", stamp(data, draft))
+        checkpoint, skipped = self.store.recovery_point(draft)
+        if skipped:
+            return self.restore_checkpoint(checkpoint, skipped)
+        path = blank_document(self.store.directory / "working", stamp(checkpoint["data"], draft))
         self.activate(draft, path)
 
     def verified(self, require_report=False):
-        if not self.adapter or not self.adapter.capture:
+        if not self.adapter or self.adapter.document != self.draft:
             raise ValueError("Open and Sync a complete drawing first")
-        if self.adapter.state in {"Conflict", "Stale"} or self.file_timer.isActive():
-            raise ValueError("Sync the intended drawing before continuing")
-        if self.adapter.state == "On save":
-            current = self.adapter.sync()
-            if current is None:
-                self.update_state()
-                raise ValueError("The intended file is incomplete or unavailable")
-            if current.hash != self.report_key:
-                self.queue_report()
+        if self.bridge:
+            self.poll_bridge()
+        if self.adapter.state == "Conflict":
+            raise ValueError(f"Sync the intended drawing or recover a checkpoint. {self.adapter.error}")
+        # Read the actual bound path immediately before a write, including
+        # live operations, so a missed watcher notification cannot mask a swap.
+        self.file_timer.stop()
+        self.sync_file()
+        if (not self.adapter.capture or self.adapter.state not in {"On save", "Live"}
+                or (self.adapter.state == "Live" and (not self.bridge or self.bridge.stale.is_set()))):
+            raise ValueError(f"Sync the intended drawing before continuing. {self.adapter.error}")
         if require_report and (not self.report or self.report_key != self.adapter.capture.hash
                                or self.report_ticket != self.ticket):
             raise ValueError("Wait for the current checks to finish")
@@ -558,6 +708,8 @@ class Window(QMainWindow):
             self.notice("Copy saved. Open it deliberately to continue editing.")
 
     def launch_editor(self):
+        if self.launch_job is not None:
+            raise ValueError("An isolated editor is already starting")
         data = self.verified()
         safe_editor_copy(parse_svg(data))
         if not self.confirm("Isolated Inkscape",
@@ -571,33 +723,65 @@ class Window(QMainWindow):
         session = uid()
         profile = isolated_profile(self.store.directory / "editor" / session / "profile")
         path = blank_document(self.store.directory / "editor" / session, stamp(data, self.draft, session))
+        tag = "sg" + session.replace("-", "")
+        if self.auto_snapshots:
+            self.launch_binding = self.draft, path, session, tag, profile
+            self.launch_job = self.native_pool.submit(NativeSnapshots.start, tag)
+            self.notice("Starting a private control bus for read-only snapshots…")
+        else:
+            self.start_editor(self.draft, path, session, tag, profile)
+
+    def finish_editor_launch(self):
+        if not self.launch_job or not self.launch_job.done():
+            return
+        job = self.launch_job
+        self.launch_job = None
+        binding = self.launch_binding
+        try:
+            native = job.result()
+        except (OSError, RuntimeError) as error:
+            native = None
+            self.capabilities["Automatic snapshot"] = str(error)
+        if not self.closing and binding[0] == self.draft:
+            self.action(lambda: self.start_editor(*binding, native=native))
+        elif native:
+            native.close()
+
+    def start_editor(self, draft, path, session, tag, profile, *, native=None):
+        self.maybe_checkpoint(final=True)
         self.detach()
-        bridge = Bridge(session, self.draft)
+        bridge = Bridge(session, draft)
         process = QProcess(self)
         environment = QProcessEnvironment.systemEnvironment()
         environment.insert("INKSCAPE_PROFILE_DIR", str(profile))
         environment.insert("SG_WORKING", str(path.resolve()))
         for name, value in bridge.environment().items():
             environment.insert(name, value)
+        if native:
+            environment.insert("DBUS_SESSION_BUS_ADDRESS", native.address)
         process.setProcessEnvironment(environment)
         process.setProgram(self.editor)
-        tag = session.replace("-", "")
-        process.setArguments([f"--app-id-tag=sg{tag}", str(path)])
+        process.setArguments([f"--app-id-tag={tag}", str(path)])
         success, _ = process.startDetached()
         process.deleteLater()
         if not success:
             bridge.close()
+            if native:
+                native.close()
             self.capabilities["Launch"] = "failed"
             raise ValueError("Inkscape did not start. Choose an installed executable.")
         self.bridge = bridge
-        self.editor_selection = ()
+        self.native_bus = native
+        if native:
+            self.editor_dispatch = lambda request: self.native_pool.submit(native, request)
+            self.capabilities["Automatic snapshot"] = "Awaiting a verified listener and action"
         version_probe = QProcess(self)
         version_probe.setProcessEnvironment(environment)
         version_probe.finished.connect(lambda *_: self.record_editor_version(version_probe))
         version_probe.start(self.editor, ["--version"])
         self.capabilities["Launch"] = "observed available"
-        self.activate(self.draft, path, keep_bridge=True)
-        self.notice("Use the private drawing. Save to update this inspector or choose Sync drawing in Extensions.")
+        self.activate(draft, path, keep_bridge=True)
+        self.notice("Use the private drawing. Saves refresh automatically. Connect drawing to observe unsaved edits.")
 
     def record_editor_version(self, process):
         version = bytes(process.readAllStandardOutput()).decode(errors="replace").strip()
@@ -631,6 +815,7 @@ class Window(QMainWindow):
         self.show_report_details(report)
         self.selection_info()
         self.notice("Checks updated. Double-click a warning or total to inspect its pieces.")
+        self.update_recovery_status()
 
     def show_report_details(self, report):
         self.issues.clear()
@@ -652,11 +837,14 @@ class Window(QMainWindow):
             return
         counts = report.counts
         n = counts["leaves"]
-        all_ids = [row.target for row in report.rows]
+        all_ids = [row.target for row in report.glass]
+        candidates = [row.target for row in report.rows if row.piece.candidate]
+        if candidates:
+            self.item(self.metrics, f"{len(candidates)} stroke-only candidates to review", candidates)
         self.item(self.metrics, f"{report.baseline}\nFrozen comparison baseline")
         self.item(self.metrics, f"{n} glass pieces · {counts['area']:,.2f} mm²", all_ids)
         self.item(self.metrics, f"{counts['cuts']} confirmed cuts · {counts['pending']} pending",
-                  [row.target for row in report.rows if row.cut is None])
+                  [row.target for row in report.glass if row.cut is None])
         self.item(self.metrics, f"{counts['components']} selected components",
                   [row.target for row in report.rows if row.material and row.cut])
         for key_name, label, field in (("manufacturing", "Manufacturing reuse", "baseline"),
@@ -726,6 +914,8 @@ class Window(QMainWindow):
 
     def choose_material(self, live=False):
         row, = self.selected_rows(single=True)
+        if row.piece.candidate:
+            raise ValueError("Use Save cut to approve the stroke-only contour before assigning material")
         before = self.verified()
         all_materials = self.store.rows("SELECT * FROM material ORDER BY name")
         if not all_materials:
@@ -781,8 +971,10 @@ class Window(QMainWindow):
                             f"{capability} in the private working drawing. Apply using the Extensions menu "
                             "in the intended tab, then run Sync drawing to verify. Continue?"):
             return
-        if self.verified(require_report=True) != data:
-            raise ValueError("Snapshot changed before dispatch")
+        if (self.verified(require_report=True) != data or self.adapter.state != "Live"
+                or not self.bridge or self.bridge.stale.is_set()
+                or row and row.piece.xml_id not in self.editor_selection):
+            raise ValueError("Snapshot or editor selection changed before dispatch")
         request = self.store.operation(capability, self.draft, "pending")
         command.update(request=request, base=digest(data), expires=time.monotonic()+90, capability=capability)
         with self.bridge.lock:
@@ -1233,6 +1425,8 @@ class Window(QMainWindow):
                 if accepted:
                     self.schedule.intervals = dict(self.schedule.intervals)
                     self.schedule.intervals[name] = value
+                    if name == "checks" and self.sync:
+                        self.sync.quiet = value
                     self.store.set_setting("quiet." + name, str(value))
                     self.queue_report()
 
@@ -1256,10 +1450,10 @@ class Window(QMainWindow):
                 self.item(self.history, f"Revision v{row['version']} · {row['note']}\n{row['created']}",
                           ("revision", row["id"]))
         for row in self.store.rows(
-            """SELECT c.id,d.name,c.note,c.created FROM checkpoint c JOIN draft d ON c.draft=d.id
+            """SELECT c.id,d.name,c.note,c.created,c.kind FROM checkpoint c JOIN draft d ON c.draft=d.id
                ORDER BY c.rowid DESC LIMIT 150"""
         ):
-            self.item(self.history, f"{row['name']} · {row['note']}\n{row['created']}",
+            self.item(self.history, f"{row['name']} · {row['kind']} · {row['note']}\n{row['created']}",
                       ("checkpoint", row["id"]))
 
     def checkpoint(self):
@@ -1267,8 +1461,13 @@ class Window(QMainWindow):
         note = self.ask("Save checkpoint", "Note", "Checkpoint")
         if note is not None and self.verified(require_report=True) == data:
             with self.store.transaction():
-                self.store.checkpoint(self.draft, data, note)
+                key = self.store.checkpoint(self.draft, data, note)
                 self.store.operation("checkpoint", self.draft)
+            self.checkpoint_record = self.store.one("SELECT * FROM checkpoint WHERE id=?", (key,))
+            self.recovery_offer = None
+            self.checkpoint_schedule.reset()
+            self.checkpoint_error = ""
+            self.update_recovery_status()
             self.refresh_history()
             self.notice("Checkpoint saved. Restore copy recovers it as a separate draft.")
 
@@ -1288,8 +1487,8 @@ class Window(QMainWindow):
                             f"v{version} · {counts['leaves']} pieces · {counts['pending']} pending cuts\n"
                             f"{len(self.report.issues)} checks are recorded by the current analysis. Publish for review?"):
             return
-        if self.verified(require_report=True) != data:
-            raise ValueError("The drawing changed. Review it again before publishing")
+        if self.verified(require_report=True) != data or self.adapter.state != "On save":
+            raise ValueError("The saved drawing changed. Review it again before publishing")
         with self.store.transaction():
             entity = draft["entity"] or self.store.entity("design", draft["name"])
             self.store.revision(entity, version, data, note, baseline=draft["baseline"],
@@ -1313,9 +1512,38 @@ class Window(QMainWindow):
         title = self.store.one("SELECT name FROM entity WHERE id=?", (row["entity"],))[0]
         return row["data"], title, row["baseline"], row["entity"], row["profile"]
 
+    def restore_checkpoint(self, checkpoint, skipped=0):
+        if skipped and not self.confirm(
+            "Earlier checkpoint available",
+            f"{skipped} checkpoint(s) failed verification. Restore the earlier verified "
+            f"{checkpoint['kind'].lower()} checkpoint from {checkpoint['created']} as a new draft?",
+        ):
+            return
+        draft = self.store.one("SELECT * FROM draft WHERE id=?", (checkpoint["draft"],))
+        self.add_draft(draft["name"] + " · recovered", checkpoint["data"], draft["baseline"],
+                       draft["entity"], draft["profile"], kind="Recovery")
+        self.notice("Recovered a separate working copy." if not skipped else
+                    f"Recovered the earlier checkpoint after skipping {skipped} invalid checkpoint(s).")
+
+    def recover_current(self):
+        draft = self.draft or self.store.setting("last_draft")
+        if not draft:
+            raise ValueError("Select a recoverable draft in History")
+        point, skipped = self.store.recovery_point(draft)
+        if skipped or self.confirm("Recover draft",
+                                   f"Restore the {point['kind'].lower()} checkpoint from {point['created']} in a new draft?"):
+            self.restore_checkpoint(point, skipped)
+
     def restore(self):
+        item = self.history.currentItem()
+        if item and item.data(ROLE)[0] == "checkpoint":
+            _, key = item.data(ROLE)
+            selected = self.store.one("SELECT draft FROM checkpoint WHERE id=?", (key,))
+            if not selected:
+                raise ValueError("That checkpoint is no longer available. Refresh History.")
+            return self.restore_checkpoint(*self.store.recovery_point(selected["draft"], through=key))
         data, title, baseline, entity, profile = self.history_data()
-        self.add_draft(title + " · restored", data, baseline, entity, profile)
+        self.add_draft(title + " · restored", data, baseline, entity, profile, kind="Recovery")
         self.notice("Recovered a separate draft. The retained snapshot is available in History.")
 
     def compare_history(self):
@@ -1369,11 +1597,133 @@ class Window(QMainWindow):
         if path:
             self.store.export_feedback(path)
 
+    def checkpoint_settings(self):
+        value, ok = QInputDialog.getDouble(self, "Automatic checkpoints", "Interval in seconds",
+                                           self.checkpoint_schedule.interval, 1., 3600., 1)
+        if not ok:
+            return
+        self.checkpoint_schedule.interval = value
+        self.checkpoint_schedule.reset()
+        self.store.set_setting("checkpoint.interval", str(value))
+        maximum, ok = QInputDialog.getInt(self, "Automatic checkpoint retention",
+                                         "Keep this many automatic checkpoints per draft (0 keeps all)",
+                                         int(self.store.setting("checkpoint.retain") or 0), 0, 10000)
+        if ok:
+            self.store.set_setting("checkpoint.retain", str(maximum))
+
+    def capture_fingerprint(self):
+        capture = self.adapter.capture
+        if self.fingerprint_cache and self.fingerprint_cache[0] == capture.hash:
+            return self.fingerprint_cache[1]
+        fingerprint = content_digest(capture.data)
+        self.fingerprint_cache = capture.hash, fingerprint
+        return fingerprint
+
+    def checkpoint_fingerprint(self):
+        record = self.checkpoint_record
+        if not record:
+            return None
+        if not self.checkpoint_digest_cache or self.checkpoint_digest_cache[0] != record["id"]:
+            self.checkpoint_digest_cache = record["id"], self.store.checkpoint_content(record)
+        return self.checkpoint_digest_cache[1]
+
+    def update_recovery_status(self):
+        if not self.adapter:
+            return
+        recent = self.checkpoint_record
+        capture = self.adapter.capture
+        pending = any(draft == self.draft for draft, _ in self.checkpoint_jobs.values())
+        key = (capture.hash if capture else None, recent["id"] if recent else None,
+               self.checkpoint_error, self.adapter.state, self.file_timer.isActive(), pending, self.recovery_offer)
+        if key == self.recovery_notice_key:
+            return
+        self.recovery_notice_key = key
+        prefix = f"Checkpoint {recent['created'][11:19]} UTC" if recent else "No verified checkpoint"
+        state = self.adapter.state
+        if self.checkpoint_error:
+            status = self.checkpoint_error
+        elif state not in {"Live", "On save"} or self.file_timer.isActive():
+            status = "New changes may be unprotected"
+        elif capture and self.recovery_offer and self.recovery_offer == self.capture_fingerprint():
+            status = "Saved SVG differs. Recover checkpoint or Sync saved file."
+        elif capture and recent and self.checkpoint_fingerprint() == self.capture_fingerprint():
+            status = "Verified live SVG protected" if state == "Live" else "Saved SVG protected · unsaved edits unavailable"
+        elif any(draft == self.draft for draft, _ in self.checkpoint_jobs.values()):
+            status = "Protecting verified SVG…"
+        else:
+            status = "New changes awaiting checkpoint" if state == "Live" else "Saved changes awaiting checkpoint · unsaved edits unavailable"
+        self.recovery_status.setText(f"{prefix} · {status}")
+
+    def maybe_checkpoint(self, *, final=False):
+        if not self.adapter or self.adapter.document != self.draft or self.closing:
+            return
+        if not final and (self.checkpoint_jobs or not self.checkpoint_schedule.due()):
+            return
+        self.checkpoint_schedule.reset()
+        try:
+            data = self.verified()
+            fingerprint = self.capture_fingerprint()
+        except FAILURES:
+            return
+        if fingerprint == self.recovery_offer or self.checkpoint_fingerprint() == fingerprint:
+            return
+        if (self.draft, fingerprint) in self.checkpoint_jobs.values():
+            return
+        retain = int(self.store.setting("checkpoint.retain") or 0)
+        marker = self.store.last_explicit_checkpoint(self.draft)
+        job = self.checkpoint_pool.submit(write_automatic_checkpoint, self.store.directory,
+                                          self.draft, data, retain, marker)
+        self.checkpoint_jobs[job] = self.draft, fingerprint
+        self.update_recovery_status()
+
+    def finish_checkpoints(self):
+        for job, (draft, _) in list(self.checkpoint_jobs.items()):
+            if not job.done():
+                continue
+            del self.checkpoint_jobs[job]
+            try:
+                written = job.result()
+            except FAILURES as error:
+                self.checkpoint_error = f"Checkpoint failed. {error}"
+                self.notice(self.checkpoint_error)
+                if self.closing:
+                    self.closing = False
+                    self.skip_final_checkpoint = True
+                    self.notice("Final checkpoint failed. Review History or close again to exit.")
+            else:
+                if self.draft == draft:
+                    # A manual checkpoint may have been written while the
+                    # background result was on its way to the UI.
+                    self.checkpoint_record, _ = self.store.recovery_point(draft, missing_ok=True)
+                    self.checkpoint_error = ""
+                    if written:
+                        self.recovery_offer = None
+                if written:
+                    self.refresh_history()
+            self.update_recovery_status()
+
     def closeEvent(self, event):
+        if not self.closing and not self.skip_final_checkpoint:
+            self.maybe_checkpoint(final=True)
+        if self.checkpoint_jobs:
+            self.closing = True
+            event.ignore()
+            return
         self.tick.stop()
         self.detach()
         self.pool.shutdown(wait=False, cancel_futures=True)
+        self.checkpoint_pool.shutdown(wait=False)
+        if self.launch_job:
+            def close_launch(future):
+                try:
+                    future.result().close()
+                except (OSError, RuntimeError):
+                    pass
+
+            self.launch_job.add_done_callback(close_launch)
+        self.native_pool.shutdown(wait=False)
         self.store.db.close()
+        self.closed = True
         super().closeEvent(event)
 
 
@@ -1382,6 +1732,8 @@ def main(argv=None):
     parser.add_argument("--workspace", type=Path)
     parser.add_argument("--editor", help="Path to stock Inkscape executable")
     parser.add_argument("--restore-backup", type=Path, help="Restore a backup to a fresh workspace")
+    parser.add_argument("--automatic-snapshots", action="store_true",
+                        help="Try read-only refresh on a private D-Bus with a disposable editor profile")
     parser.add_argument("--smoke", action="store_true", help="Show and render a window, then exit")
     args = parser.parse_args(argv)
     app = QApplication([])
@@ -1394,7 +1746,7 @@ def main(argv=None):
             parser.error("--restore-backup requires an explicit --workspace directory")
         restored = Catalogue.restore_backup(args.restore_backup, workspace)
         restored.db.close()
-    window = Window(workspace, args.editor)
+    window = Window(workspace, args.editor, automatic_snapshots=args.automatic_snapshots)
     window.show()
     if args.smoke:
         def smoke():

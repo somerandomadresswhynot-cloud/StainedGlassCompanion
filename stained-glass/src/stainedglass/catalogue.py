@@ -7,6 +7,7 @@ import json
 import sqlite3
 import uuid
 
+from .checkpoints import content_digest
 from .editor import write_copy
 from .geometry import meta, parse_svg, scan
 from .helpers.wire import digest
@@ -38,12 +39,21 @@ class Catalogue:
 
     def migrate(self):
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
-        if version > 1:
+        if version > 2:
             raise ValueError("Workspace was created by a newer companion")
         if version == 0:
             schema = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
             self.db.executescript("BEGIN IMMEDIATE;\n" + schema + "\nPRAGMA user_version=1; COMMIT;")
         with self.transaction():
+            # Check under the writer lock to support two clients opening the
+            # same existing workspace. Keep original checkpoint bytes intact.
+            if self.one("PRAGMA user_version")[0] == 1:
+                self.db.execute("ALTER TABLE checkpoint ADD COLUMN kind TEXT NOT NULL DEFAULT 'Manual' "
+                                "CHECK(kind IN ('Opened','Automatic','Manual','Recovery'))")
+                self.db.execute("ALTER TABLE checkpoint ADD COLUMN content_digest TEXT")
+                self.db.execute("UPDATE checkpoint SET kind='Opened' WHERE note='Opened' AND "
+                                "rowid IN (SELECT MIN(rowid) FROM checkpoint GROUP BY draft)")
+                self.db.execute("PRAGMA user_version=2")
             if not self.setting("library"):
                 library = self.library("My library")
                 self.set_setting("library", library)
@@ -58,11 +68,10 @@ class Catalogue:
         self.db.execute("BEGIN IMMEDIATE")
         try:
             yield
+            self.db.commit()
         except BaseException:
             self.db.rollback()
             raise
-        else:
-            self.db.commit()
 
     def one(self, query, parameters=()):
         return self.db.execute(query, parameters).fetchone()
@@ -148,29 +157,92 @@ class Catalogue:
         self.db.executemany("INSERT INTO baseline_design VALUES (?,?)", [(key, item) for item in designs])
         return key
 
-    def open_draft(self, name, data, baseline=None, entity=None, profile=None):
+    def open_draft(self, name, data, baseline=None, entity=None, profile=None, *, kind="Opened"):
+        from .design import stamp
+
         key = uid()
         self.db.execute("INSERT INTO draft VALUES (?,?,?,?,?)", (
             key, name, entity, baseline or self.freeze(name + " baseline"),
             profile or self.setting("profile"),
         ))
-        self.checkpoint(key, data, "Opened")
+        self.checkpoint(key, stamp(data, key), kind, kind=kind)
         return key
 
-    def checkpoint(self, draft, data, note):
+    def checkpoint(self, draft, data, note, *, kind="Manual"):
         root = parse_svg(data)
+        if root.get(meta("document")) != draft:
+            raise ValueError("The checkpoint document ID disagrees with its draft")
         revisions, materials = self.references(root)
         key = uid()
-        self.db.execute("INSERT INTO checkpoint VALUES (?,?,?,?,?,?)",
-                        (key, draft, now(), note, data, digest(data)))
+        self.db.execute(
+            """INSERT INTO checkpoint(id,draft,created,note,data,digest,kind,content_digest)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (key, draft, now(), note, data, digest(data), kind, content_digest(data)),
+        )
         self.db.executemany("INSERT INTO checkpoint_ref VALUES (?,?)", [(key, ref) for ref in revisions])
         self.db.executemany("INSERT INTO checkpoint_material VALUES (?,?)", [(key, m) for m in materials])
         return key
 
+    def last_explicit_checkpoint(self, draft):
+        row = self.one("SELECT id FROM checkpoint WHERE draft=? AND kind!='Automatic' ORDER BY rowid DESC LIMIT 1",
+                       (draft,))
+        return row["id"] if row else None
+
+    def checkpoint_if_changed(self, draft, data, *, retain=0, explicit_marker=None):
+        latest, _ = self.recovery_point(draft, missing_ok=True)
+        if explicit_marker is not None and self.last_explicit_checkpoint(draft) != explicit_marker:
+            return latest, False
+        if latest and self.checkpoint_content(latest) == content_digest(data):
+            return latest, False
+        key = self.checkpoint(draft, data, "Draft recovery", kind="Automatic")
+        if retain > 0:
+            expired = [(row[0],) for row in self.rows(
+                """SELECT id FROM checkpoint WHERE draft=? AND kind='Automatic'
+                   ORDER BY rowid DESC LIMIT -1 OFFSET ?""", (draft, retain),
+            )]
+            self.db.executemany("DELETE FROM checkpoint_ref WHERE checkpoint=?", expired)
+            self.db.executemany("DELETE FROM checkpoint_material WHERE checkpoint=?", expired)
+            self.db.executemany("DELETE FROM checkpoint WHERE id=?", expired)
+        return self.one("SELECT * FROM checkpoint WHERE id=?", (key,)), True
+
+    @staticmethod
+    def checkpoint_content(row):
+        # Legacy drafts stored unstamped source snapshots. Compare them in the
+        # recovered draft frame without altering their archived bytes.
+        if row["content_digest"]:
+            return row["content_digest"]
+        from .design import stamp
+
+        return content_digest(stamp(row["data"], row["draft"]))
+
+    def recovery_point(self, draft, *, through=None, missing_ok=False):
+        rows = self.db.execute(
+            """SELECT * FROM checkpoint WHERE draft=? AND (? IS NULL OR rowid<=(SELECT rowid
+               FROM checkpoint WHERE id=?)) ORDER BY rowid DESC""", (draft, through, through),
+        )
+        skipped = 0
+        for row in rows:
+            try:
+                valid = digest(row["data"]) == row["digest"]
+                if valid:
+                    root = parse_svg(row["data"])
+                    if row["content_digest"]:
+                        valid = (root.get(meta("document")) == draft
+                                 and content_digest(row["data"]) == row["content_digest"])
+                    self.references(root)
+            except (ValueError, TypeError):
+                valid = False
+            if valid:
+                return row, skipped
+            skipped += 1
+        if missing_ok:
+            return None, skipped
+        raise ValueError("No verified checkpoint to recover")
+
     def recover(self, draft):
-        row = self.one("SELECT * FROM checkpoint WHERE draft=? ORDER BY rowid DESC LIMIT 1", (draft,))
-        if not row or digest(row["data"]) != row["digest"]:
-            raise ValueError("No verified checkpoint to recover")
+        row, skipped = self.recovery_point(draft)
+        if skipped:
+            raise ValueError("Latest checkpoint failed verification. Review the earlier recovery point.")
         return row
 
     def assets(self, kind=None, include_hidden=False):
@@ -225,7 +297,7 @@ class Catalogue:
         with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro", uri=True)) as archive:
             if (archive.execute("PRAGMA integrity_check").fetchone()[0] != "ok"
                     or archive.execute("PRAGMA foreign_key_check").fetchone()
-                    or archive.execute("PRAGMA user_version").fetchone()[0] != 1):
+                    or archive.execute("PRAGMA user_version").fetchone()[0] not in {1, 2}):
                 raise ValueError("Invalid catalogue backup")
         directory.mkdir(parents=True, exist_ok=True)
         write_copy(directory / "catalogue.sqlite3", path.read_bytes())

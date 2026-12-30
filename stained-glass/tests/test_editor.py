@@ -13,7 +13,7 @@ from stainedglass.helpers.wire import Events, digest, receive, send
 
 def test_saved_adapter_partial_replace_and_deduplicate(tmp_path):
     path = tmp_path / "saved glass é.svg"
-    first = xml(blank())
+    first = stamp(xml(blank()), "document")
     write_copy(path, first)
     adapter = FileAdapter("document", path)
     capture = adapter.sync()
@@ -23,7 +23,7 @@ def test_saved_adapter_partial_replace_and_deduplicate(tmp_path):
     os.replace(partial, path)
     assert adapter.sync() is None
     assert adapter.capture is capture and adapter.state == "Conflict"
-    replacement = write_copy(tmp_path / "replacement", xml(blank(90, 30)))
+    replacement = write_copy(tmp_path / "replacement", stamp(xml(blank(90, 30)), "document"))
     os.replace(replacement, path)
     assert adapter.sync().generation == 2
     assert adapter.state == "On save"
@@ -52,14 +52,18 @@ def test_debounce_from_last_edit():
 def test_split_events_bursts_empty_selection_and_replay():
     records = []
     events = Events(lambda op, payload: records.append((op, payload)))
-    for data in (b"<updateSelec", b'tion><selObj id="a"/>', b"</updateSelection><add/>",
-                 b"<attribute_change/><delete/><updateSelection/>", b"<order_change/><content_change/>"):
+    for data in (b"<event type='updateSelec", b"""tion'><selObj id="a"/>""",
+                 b'</event><event type="add" parent="layer"><path id="a"/></event>',
+                 b'<event type="attribute_change" element-id="a"/><event type="delete" child="a"/>',
+                 b'<event type="updateSelection"/><event type="order_change" element-id="layer"/>',
+                 b'<event type="content_change" element-id="caption"/>'):
         events.feed(data)
     assert records[0] == ("selection", ["a"])
     assert records[4] == ("selection", [])
     assert [op for op, _ in records].count("invalidate") == 5
     with pytest.raises(ValueError, match="lacks ID"):
-        events.feed(b"<updateSelection><selObj/>")
+        events.feed(b'<event type="updateSelection"><selObj/></event>')
+    assert records[-1] == ("resync", "malformed")
 
 
 def test_loopback_duplicate_lost_wrong_doc_and_snapshot():
@@ -94,11 +98,11 @@ def test_loopback_duplicate_lost_wrong_doc_and_snapshot():
 
 
 def test_undo_redo_capture_freshness(tmp_path):
-    first = xml(blank())
+    first = stamp(xml(blank()), "drawing")
     path = write_copy(tmp_path / "saved.svg", first)
     adapter = FileAdapter("drawing", path)
     assert adapter.sync().generation == 1
-    data = xml(blank(30, 40))
+    data = stamp(xml(blank(30, 40)), "drawing")
     adapter.observe(data)
     assert adapter.observe(first).generation == 3
     assert adapter.observe(data).generation == 4
@@ -151,11 +155,11 @@ def test_installed_helper_cli_and_stdin(tmp_path):
     try:
         command = [sys.executable, str(profile / "extensions" / "bridge.py"), "--mode=listen",
                    "--id=selected", str(sample)]
-        result = subprocess.run(command, input=b"<updateSelection/><attribute_change/>", env=dict(
+        result = subprocess.run(command, input=b'<event type="updateSelection"/><event type="attribute_change" element-id="selected"/>' , env=dict(
             env, DOCUMENT_PATH=str(sample)), capture_output=True, check=True, timeout=8)
         assert result.stdout == b""
         events = [bridge.events.get_nowait() for _ in range(4)]
-        assert [event["op"] for event in events] == ["snapshot", "selection", "invalidate", "invalidate"]
+        assert [event["op"] for event in events] == ["snapshot", "selection", "invalidate", "disconnect"]
         assert bridge.snapshot(events[0])[1] == ["selected"]
         assert events[1]["payload"] == []
         renamed = write_copy(tmp_path / "save as.svg", sample.read_bytes())
@@ -163,5 +167,34 @@ def test_installed_helper_cli_and_stdin(tmp_path):
                                 capture_output=True, timeout=8)
         assert result.returncode != 0 and not result.stdout
         assert bridge.events.empty()
+    finally:
+        bridge.close()
+
+
+def test_automatic_helper_replies_with_request_id_and_refuses_wrong_tab(tmp_path):
+    import subprocess
+    import sys
+
+    from stainedglass.editor import isolated_profile
+
+    session, document = str(uuid.uuid4()), str(uuid.uuid4())
+    data = stamp(xml(blank()), document, session)
+    path = write_copy(tmp_path / "managed.svg", data)
+    other = write_copy(tmp_path / "other tab.svg", data)
+    helper = isolated_profile(tmp_path / "profile") / "extensions" / "bridge.py"
+    bridge = Bridge(session, document)
+    request = str(uuid.uuid4())
+    command = [sys.executable, str(helper), "--mode=refresh", "--request=" + request, str(path)]
+    environment = dict(os.environ, **bridge.environment(), SG_WORKING=str(path))
+    try:
+        denied = subprocess.run(command, env=dict(environment, DOCUMENT_PATH=str(other)),
+                                capture_output=True, check=True, timeout=8)
+        assert not denied.stdout and not denied.stderr and bridge.events.empty()
+        received = subprocess.run(command, env=dict(environment, DOCUMENT_PATH=str(path)),
+                                  capture_output=True, check=True, timeout=8)
+        assert not received.stdout and not received.stderr
+        message = bridge.events.get(timeout=2)
+        assert message["request"] == request and message["payload"]["source"] == "refresh"
+        assert bridge.snapshot(message) == (data, [])
     finally:
         bridge.close()

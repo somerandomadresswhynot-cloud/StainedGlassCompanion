@@ -348,6 +348,7 @@ class Piece:
     shared_segments: tuple
     sheet_rotation: float | None
     deformed: bool
+    candidate: bool = False
 
     @property
     def width(self):
@@ -370,6 +371,10 @@ def style_of(node):
                 (part.strip() for part in node.get("style", "").split(";")) if ":" in item)
 
 
+def zero_paint(value):
+    return bool(re.fullmatch(r"[+-]?(?:0+(?:\.0*)?|\.0+)(?:%|px|mm|cm|in|pt|pc)?", value.strip()))
+
+
 def scan(data):
     root = parse_svg(data)
     try:
@@ -386,7 +391,7 @@ def scan(data):
         attributes = {key.strip(): value.strip() for key, value in style_of(node).items()}
         get = lambda key, default=None: attributes.get(key, node.get(key, default))
         if (get("display") == "none" or get("visibility") in {"hidden", "collapse"}
-                or get("opacity") in {"0", "0.0"} or node.get(meta("role")) in {
+                or zero_paint(get("opacity", "1")) or node.get(meta("role")) in {
                     "guide", "diagnostic", "decoration", "opening"
                 } or tag in {"defs", "metadata", "namedview", "title", "desc", "text", "style"}):
             return
@@ -398,27 +403,37 @@ def scan(data):
                 issues.append(Issue("error", "Duplicate occurrence ID. Review and repair on a copy", ids))
             seen.add(occ)
         try:
-            matrix = parent @ transform(node.get("transform", ""))
+            matrix = parent if node is root else parent @ transform(node.get("transform", ""))
             matrix.inverse()
         except ValueError as error:
             issues.append(Issue("review", str(error), ids))
             return
         inherited = dict(inherited)
-        for key in ("fill", "fill-rule"):
-            inherited[key] = get(key, inherited.get(key))
+        for key in inherited:
+            value = get(key, "inherit").removesuffix("!important").strip()
+            if value != "inherit":
+                inherited[key] = value
         if (get("clip-path", "none") != "none" or get("mask", "none") != "none"
                 or attributes.get("transform", "none") != "none"):
             suppressed = True
         ancestry = ancestry + ((occ, node.get(meta("source"), "")),) if occ and tag == "g" else ancestry
-        if tag in {"g", "a"}:
+        if node is root or tag in {"g", "a"}:
             for child in node:
                 visit(child, matrix, inherited, ancestry, suppressed)
             return
         if tag in {"use", "image", "svg", "polyline", "line", "switch"}:
             issues.append(Issue("review", f"Unsupported {tag}. Resolve it before counting this artwork", ids))
             return
-        if tag not in {"path", "rect", "circle", "ellipse", "polygon"} or inherited["fill"] == "none":
+        if tag not in {"path", "rect", "circle", "ellipse", "polygon"}:
             return
+        known_glass = bool(occ or node.get(meta("source")) or node.get(meta("role")) == "glass")
+        painted_fill = inherited["fill"] != "none" and not zero_paint(inherited["fill-opacity"])
+        painted_stroke = inherited["stroke"] != "none" and not (
+            zero_paint(inherited["stroke-opacity"]) or zero_paint(inherited["stroke-width"])
+        )
+        if not (known_glass or painted_fill or painted_stroke):
+            return
+        candidate = not painted_fill and not known_glass
         if suppressed or stylesheet or node.get(f"{{{INK}}}path-effect"):
             issues.append(Issue("review", "Resolve clipping, stylesheet or live effect before measuring", ids))
             return
@@ -431,7 +446,9 @@ def scan(data):
             local = contour(d, scale(sx, sy), rule)
             dot = matrix.a*matrix.c + matrix.b*matrix.d
             deformed = abs(dot)/(sx*sy) > 1e-8 or not math.isclose(sx, sy, rel_tol=1e-8)
-            if not occ:
+            if candidate:
+                issues.append(Issue("review", "Closed stroke-only contour. Register it to include it in the design", ids))
+            elif not occ:
                 issues.append(Issue("review", "Unregistered glass. Occurrence mapping missing", ids))
             if deformed:
                 issues.append(Issue("review", "Nonuniform scale or shear requires contour review", ids))
@@ -446,12 +463,13 @@ def scan(data):
             pieces.append(Piece(local_id, occ, node.get(meta("source"), ""),
                                 node.get(meta("material"), ""), node.get(meta("slot"), ""),
                                 d, rule, inherited["fill"], matrix, world, local, ancestry,
-                                node.get(meta("edges"), "unknown"), matrix.det < 0, shared, sheet_rotation[0] if sheet_rotation else None, deformed))
+                                node.get(meta("edges"), "unknown"), matrix.det < 0, shared, sheet_rotation[0] if sheet_rotation else None,
+                                deformed, candidate))
         except (ValueError, OverflowError) as error:
             issues.append(Issue("error", str(error), ids))
 
-    for node in root:
-        visit(node, page, {"fill": "#000000", "fill-rule": "nonzero"}, ())
+    visit(root, page, {"fill": "#000000", "fill-rule": "nonzero", "fill-opacity": "1",
+                       "stroke": "none", "stroke-width": "1", "stroke-opacity": "1"}, ())
     return pieces, issues
 
 

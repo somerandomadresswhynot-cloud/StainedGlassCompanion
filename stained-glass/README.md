@@ -19,8 +19,8 @@ Use `--workspace "C:\path\to\a\new folder"` to keep a disposable workspace separ
 
 1. In **Drawing → Load examples**, open the pair and review **Breakdown**. It has six pieces, two confirmed cuts, three components, 1,800 mm² of net glass and 56 mm of verified shared seam. The frozen W22 baseline matches four placements.
 2. In **Selection**, select `pair-2-right` and choose **Material**. Review the proposed change from Lagoon B to Lagoon A. The derived copy has two components. Reset follows the inherited material, and **History → Restore copy** can recover the original override.
-3. In **Drawing → Launch isolated Inkscape**, accept installation of the helpers into a private profile and pick your stock Inkscape executable. Save the working drawing in Inkscape. The companion detects a complete save. Use **Sync** if the file was replaced or an intermediate write was incomplete.
-4. For your own artwork, use **New mm drawing** or **Open SVG copy**. Draw a closed path, save it, select it in the companion and use **Save cut**. You can add materials through **Library → Libraries** and approve choices for a cut. Select multiple pinned pieces and use **Save module**. Right-click a library item to manage its labels, find usage, add it to the collection or archive it.
+3. In **Drawing → Launch isolated Inkscape**, accept installation of the helpers into a private profile and pick your stock Inkscape executable. Save the working drawing in Inkscape. The companion detects complete in-place saves and atomic replacements, including while a connected listener is waiting for fresh readback. **Sync** explicitly selects the saved SVG.
+4. For your own artwork, use **New mm drawing** or **Open SVG copy**. Draw a closed path, save it, select it in the companion and use **Save cut**. Closed outlines drawn with only a stroke appear as review candidates. Approving a cut keeps its working SVG appearance, and you can assign glass afterward. You can add materials through **Library → Libraries** and approve choices for a cut. Select multiple pinned pieces and use **Save module**. Right-click a library item to manage its labels, find usage, add it to the collection or archive it.
 5. Select a library asset and choose **Insert** to place a true-size group at page coordinates in a separate draft. **Export for import** produces an editable SVG. In Inkscape, choose editable objects if it asks how to import. Drag-out uses the same SVG. If the editor imports a linked image, use Insert or the editable import option and check dimensions after saving.
 6. In **History**, save a checkpoint, then use **Publish** with a version label such as `1.4` and a note. Publication creates a revision inside the local library. Use **Compare** to review a draft against a retained item and **Restore copy** to open a new draft from it. **Feedback** captures the context at the time the comment box opened. The redacted timeline export excludes comment text.
 
@@ -32,16 +32,30 @@ Launch a separate private drawing from the companion. Use a single named drawing
 
 If a fresh snapshot and the intended selection are verified, the companion can queue an explicit editor operation. Use the supplied request ID with **Apply pending change** and run **Sync drawing** for confirmation. Use the opt-in Node hover action only on disposable art during testing. Observe Undo, dirty state, export and reversibility before using any live write on artwork you care about. Save from the intended Inkscape tab. Remote save, native selection writes and the Node hover result still require the checks in the verification notes. [Editor contract](docs/inkscape.md) · [Verification](docs/verification.md)
 
-Run the disposable probe with the exact executable path. Add `--launch` to keep a private fixture and listen for real manual effects for two minutes. The probe prints event types and counts without logging SVG, session tokens or selection IDs.
+Run the disposable probe from this folder. Replace the executable path with the stock alpha installation on your PC. Each report uses a new filename.
 
 ```powershell
-.\.venv\Scripts\python.exe tools\probe_editor.py --editor "C:\path\to\inkscape.exe"
-.\.venv\Scripts\python.exe tools\probe_editor.py --editor "C:\path\to\inkscape.exe" --launch
+$inkscape = "C:\path\to\inkscape.exe"
+.\.venv\Scripts\python.exe tools\probe_editor.py --editor "$inkscape" --report "$env:TEMP\glass-cli.json"
+.\.venv\Scripts\python.exe tools\probe_editor.py --editor "$inkscape" --launch --seconds 300 --confirm-observations --report "$env:TEMP\glass-listener.json"
 ```
+
+In the disposable drawing, connect the listener, select and deselect pieces, make an edit, then run **Sync drawing**. Undo and redo the edit with a fresh snapshot after each step. Save the drawing, close it, and reopen that same copy to test reconnecting. Record focus, dirty state and Undo at the prompts. The report records the editor version, supported action information, event counts, verified replies and timings. It excludes artwork, file paths and authentication tokens.
+
+If compatible `gdbus.exe` and `dbus-daemon.exe` are on PATH, the following opt-in commands try automatic unsaved readback on a private bus. Automatic mode needs an enabled `a{ss}` action and a named drawing with a verified listener connection. Start with the probe. Confirm that a settled edit changes the companion without a save or manual Sync, and that using a second tab cannot supply a snapshot for the managed drawing.
+
+```powershell
+.\.venv\Scripts\python.exe tools\probe_editor.py --editor "$inkscape" --launch --automatic --seconds 300 --confirm-observations --report "$env:TEMP\glass-automatic.json"
+.\.venv\Scripts\python.exe -m stainedglass --workspace "$env:LOCALAPPDATA\StainedGlassAlphaTest" --editor "$inkscape" --automatic-snapshots
+```
+
+Native Windows automatic readback is still unverified. If the action is absent, fails, or returns no verified reply, save the drawing in Inkscape. The companion refreshes that saved SVG automatically.
 
 ## Recovery and portability
 
-- A partial write leaves the prior report visible and blocks publication until a complete file can be read. Save the intended tab again, use **Sync**, or restore a complete checkpoint from **History**.
+- The companion verifies the managed SVG's document ID and, for a private editor, its session ID. A partial write or mismatched file leaves the prior report visible and blocks writes, publishing and automatic checkpoints. Use **Recover current draft** to open a verified copy, or **Open SVG copy** to import the replacement as a separate draft.
+- Automatic checkpoints run every 30 seconds by default and only write changed, verified content. **Drawing → Checkpoint settings** changes the interval and sets optional retention per draft. Zero keeps all automatic checkpoints. Manual checkpoints and published revisions are retained. The status line shows the protected source and last successful checkpoint time.
+- With saved-file readback, recovery covers the latest verified save. With connected and verified live readback, it can cover the verified unsaved SVG. Recovering creates a separate draft. If recovery selects an earlier point after finding damage, the companion asks before using it. A saved copy that differs on restart leaves the recovery point available for review.
 - **Drawing → Backup workspace** creates a checked SQLite backup including the library, published SVGs and checkpoint SVGs. Save a checkpoint before taking a backup if you want it to include the current capture. Keep a separate copy of active Inkscape files and recovery directories.
 - Restore into a fresh local workspace. On reopening, select a checkpoint in History to materialize a new working file.
 

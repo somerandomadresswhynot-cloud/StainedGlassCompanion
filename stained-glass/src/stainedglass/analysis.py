@@ -52,25 +52,29 @@ class Report:
     baseline_ids: frozenset
 
     @property
+    def glass(self):
+        return [row for row in self.rows if not row.piece.candidate]
+
+    @property
     def counts(self):
-        cuts = {row.cut_entity for row in self.rows if row.cut}
+        rows = self.glass
         return dict(
-            leaves=len(self.rows),
-            area=sum(row.area for row in self.rows),
-            cuts=len(cuts),
-            components=len({(row.cut_entity, row.material) for row in self.rows if row.cut and row.material}),
-            pending=sum(row.cut is None for row in self.rows),
-            manufacturing=sum(row.baseline for row in self.rows),
-            creative=sum(row.creative for row in self.rows),
-            shared=sum(row.shared for row in self.rows),
-            new_cuts=len({row.cut_entity for row in self.rows if row.cut and not row.baseline}),
+            leaves=len(rows),
+            area=sum(row.area for row in rows),
+            cuts=len({row.cut_entity for row in rows if row.cut}),
+            components=len({(row.cut_entity, row.material) for row in rows if row.cut and row.material}),
+            pending=sum(row.cut is None for row in rows),
+            manufacturing=sum(row.baseline for row in rows),
+            creative=sum(row.creative for row in rows),
+            shared=sum(row.shared for row in rows),
+            new_cuts=len({row.cut_entity for row in rows if row.cut and not row.baseline}),
             seams=self.seams,
             unknown_edges=self.unresolved_edges,
         )
 
     def totals(self):
         demand, areas = Counter(), Counter()
-        for row in self.rows:
+        for row in self.glass:
             if row.material:
                 demand[row.material_name] += 1
                 areas[row.material_name] += row.area
@@ -82,7 +86,7 @@ class Report:
         writer.writerow(("draft", "revision", "occurrence_id", "editor_id", "cut_revision_id",
                          "cut_name", "material_id", "material_name", "quantity", "area_mm2",
                          "seam_mm", "baseline_match", "creative_match", "cross_design_match"))
-        for row in self.rows:
+        for row in self.glass:
             writer.writerow((draft, revision, row.piece.occurrence, row.piece.xml_id, row.cut or "", row.name,
                              row.material or "", row.material_name, 1, f"{row.area:.6f}", f"{row.seam:.6f}",
                              int(row.baseline), int(row.creative), int(row.shared)))
@@ -174,7 +178,7 @@ def analyze(store, data, draft, *, suggestions=True):
         pin = cuts.get(piece.source)
         candidates = [key for key in cuts if key in enabled or key in baseline_ids or key == piece.source]
         matches, near = [], []
-        if not piece.deformed:
+        if not piece.deformed and not piece.candidate:
             for key in candidates:
                 if piece.reflected and not cuts[key]["mirror"]:
                     continue
@@ -199,7 +203,7 @@ def analyze(store, data, draft, *, suggestions=True):
         if pin and piece.source != cut:
             issues.append(Issue("review", f"{piece.width:.3f} mm wide. Pinned cut expects "
                                 f"{pin['width']:.3f} mm. Approve a new cut or restore the contour", ids))
-        elif not cut:
+        elif not cut and not piece.candidate:
             reason = "Multiple exact library cuts. Review the identity" if matches else "New or unresolved cut"
             issues.append(Issue("review", f"{reason}. Measured {piece.width:.3f} × {piece.height:.3f} mm", ids))
         if near and suggestions and not cut:
@@ -207,6 +211,10 @@ def analyze(store, data, draft, *, suggestions=True):
             issues.append(Issue("suggestion", f"{cuts[key]['name']} differs by {deviation:.4f} mm. Review", ids))
         restriction = cut or (piece.source if pin else None)
         eligible = set(allowed.get(restriction, [])) if restriction else set(materials)
+        if restriction and not eligible and not cuts[restriction]["material"]:
+            # An approved contour can be saved before its first material.
+            # Explicit selection is still required and slot rules still apply.
+            eligible = set(materials)
         for _, assembly in piece.path:
             slot_rules = slot_allowed.get((assembly, piece.slot))
             if slot_rules is not None:
@@ -221,7 +229,7 @@ def analyze(store, data, draft, *, suggestions=True):
                 break
         if not inherited and restriction:
             inherited = cuts[restriction]["material"]
-        selected = piece.material or inherited
+        selected = None if piece.candidate else piece.material or inherited
         material = materials.get(selected)
         reflected = piece.reflected
         if cut and distance(piece.local.wkb, cut, False, False) > EXACT:
@@ -243,11 +251,11 @@ def analyze(store, data, draft, *, suggestions=True):
         rows.append(Row(piece, target, cut, cuts[cut]["entity"] if cut else None, lineage,
                         selected if material and not reason else None,
                         inherited, is_baseline, lineage in shapes, is_shared, reflected,
-                        cuts[cut]["name"] if cut else "Pending cut",
+                        cuts[cut]["name"] if cut else ("Stroke-only candidate" if piece.candidate else "Pending cut"),
                         material["name"] if material and not reason else "Unresolved material",
                         tuple(sorted(eligible))))
     clearance = store.one("SELECT clearance FROM profile WHERE id=?", (draft_row["profile"],))[0]
-    seams, unresolved = check_edges(rows, issues, clearance)
+    seams, unresolved = check_edges([row for row in rows if not row.piece.candidate], issues, clearance)
     return Report(rows, issues, baseline["name"], seams, unresolved, baseline_ids)
 
 

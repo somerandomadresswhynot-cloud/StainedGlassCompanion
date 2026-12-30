@@ -8,14 +8,15 @@ The automated verification ran on Linux x86-64 with Python 3.12.14, PySide6 6.12
 |---|---|
 | Independent fixture checker | Passed. Two SVGs, nine placements and the pair's 4/6 baseline result |
 | Dependency consistency | Passed |
-| Automated suite | 19 passed |
+| Reviewed PR baseline | 19 passed before the fixes. Five new targeted regressions reproduced the review findings |
+| Corrected automated suite | 65 passed, including existing design workflows and new offscreen Qt integration |
 | Qt launch and interaction | Passed offscreen. Tested at 420 and 740 logical pixels. The suite exercised selection, material changes, a fresh derived draft, publication and restart |
 | Isolated Linux Inkscape CLI | Version and saved fixture readback passed. `--query-all` returned five rows. The four extension action IDs and `document-save` were absent from the headless action listing |
 | Reference data protection | Passed. The importer reads SQLite in read-only mode. Loading twice retains the edits and record counts |
 
 The pair produced six glass leaves, 1,800 mm² net area, two cuts, three components, 4/6 manufacturing and creative matches, 6/6 cross-design matches and 56 mm of verified shared seam. Scaling the first left wing to 25 mm produced one pending cut and a separate seam discrepancy. Approving W25 produced three cuts, four components, 3/6 manufacturing matches, 4/6 creative matches and two cuts outside the baseline. Reassigning just the second right wing to A reduced the component count to two. Lagoon ribbed was rejected despite sharing A's colour. CSV totals were independently read and checked.
 
-The blank-workspace check registered a freshly drawn 22 mm curved outline, made a module, inserted it twice, applied an override to one leaf and restored a retained version. An interrupted checkpoint transaction recovered the previous complete state. The editor harness tested split fragments, empty selection, edit invalidation, duplicate requests, sequence gaps, wrong document, changed working path, stale digest and guarded hover metadata restoration.
+The blank-workspace check registered a freshly drawn 22 mm curved outline, made a module, inserted it twice, applied an override to one leaf and restored a retained version. An interrupted checkpoint transaction recovered the previous complete state. Editor replay covered alpha-format split fragments, empty selection, edit invalidation, duplicate requests, sequence gaps, wrong document, changed working path, stale digest and guarded hover metadata restoration.
 
 ## Editor capabilities
 
@@ -28,12 +29,28 @@ The blank-workspace check registered a freshly drawn 22 mm curved outline, made 
 | Selection write | Companion selection works | Native selection write unavailable in the shipped bridge |
 | Group insertion | Positioned editable SVG groups and regenerated IDs passed, including a transformed layer | In-editor apply effect and single Undo untested |
 | Material change | Reversible local override and guarded effect output passed | Live effect and postcondition in the actual editor untested |
-| Save | Saved file readback, atomic replacement and partial-write recovery passed | Save As and wrong-target behavior untested. Companion remote save is unavailable. Use the editor's Save and the companion's Sync |
+| Save | Saved file readback, atomic replacement and partial-write recovery passed | Save As and wrong-target behavior untested. Companion remote save is unavailable. Ordinary editor saves refresh automatically |
 | Drag | Transfer emits a file URL to a retained true-size SVG. Insert and editable SVG export passed | Editable drop, linked-image outcome and cancelled drop untested |
 | Hover | Explicit metadata setting and restoration passed on a disposable DOM | Actual Node highlight, dirty state, Undo and exported artwork untested |
 | Piece actions | Companion context menu and Qt inspector route are available | Editor menu focus and handoff untested. Stock canvas right-click injection is outside this build |
 
-The file workflow is the verified route. Guarded live commands require a fresh bound snapshot and an explicit menu effect in the intended tab. The helper rejects an absent or different working path. An invalidation marks readback stale and prompts Sync. No automatic D-Bus dispatch was enabled. The optional native control path remains open pending action signature and target binding checks on Windows. Material and process modelling is for design review. The app reports known contact and clearance, with unresolved fit and grain restrictions requiring review.
+The saved-file workflow is verified offscreen. The companion can display a distinct last verified live SVG and a later verified save. A fresh bound snapshot remains required for explicit editor writes. Automatic readback is opt-in and needs a private D-Bus, an enabled `a{ss}` effect and a verified response. Local GLib testing verified the signature and exact request ID delivered to a test action. Native alpha concurrency, focus, dirty state and undo behavior are untested. The manual Windows probe produces a redacted report. [Windows commands](../README.md#try-the-windows-editor-bridge-on-a-copy)
+
+## Corrective regression matrix
+
+| Issue | Previous behaviour | Correction | Automated evidence | Windows evidence |
+|---|---|---|---|---|
+| Alpha events | Selection was mistaken for a mutation | Read `event/@type`, validate records, and retain the current editor selection | Source-derived fixtures split at every byte, malformed input, empty selection while analysis is pending | Native event capture untested |
+| Continuous analysis | A mutation required a manual effect and suppressed ordinary saves | Coalesce mutations, correlate optional automatic readback, and process saved files independently | Fake-clock bursts and timeout tests, stale Qt results, Undo/Redo replay, verified socket frames and file watcher replacement | Private GLib action tested on Linux with a test receiver. Actual alpha effect coexistence and end-to-end latency untested |
+| Managed identity | A different SVG at the same path could be accepted | Require the correct document and expected session, retain good captures, block affected writes and offer a separate recovery draft | Wrong IDs and missing markers, stale generation, partial reads, denied publication/checkpoint and recovery | Windows Save As and atomic replacement untested |
+| Stroke-only contours | Fill-free cuts disappeared from inspection | Show closed stroke-only shapes for review, preserve registered glass and keep unapproved shapes out of manufacturing totals | Primitives, curved and compound paths, style inheritance, hidden cases and Qt approval followed by material assignment | Native editing untested |
+| Checkpoints | Periodic recovery was absent | Write transactional checkpoints for changed verified content, with typed history, optional retention and explicit fallback | Fake-clock UI lifecycle, material and geometry changes, viewport deduplication, restart, migration, rollback and corruption | Offscreen SQLite/Qt evidence. Native Windows crash and recovery walkthrough pending |
+
+### Recovery migration and settings
+
+Catalogue schema version 2 adds a checkpoint type and a normalized content digest beside the existing full-SVG integrity digest. The version 1 migration retains existing SVG bytes, references, and notes. It identifies original opening checkpoints and classifies other legacy rows as manual. Legacy content fingerprints are calculated using the recovered draft identity. New history entries show Opened, Automatic, Manual or Recovery.
+
+The default interval is 30 seconds. `checkpoint.interval` and `checkpoint.retain` are saved by **Drawing → Checkpoint settings**. The default retention of zero preserves all checkpoints. A positive setting applies only to automatic checkpoints of the current draft when a new automatic checkpoint is written. The scheduler reads the verified source and uses a background SQLite transaction. A later manual checkpoint takes precedence over a delayed automatic write. At restart, a different working SVG leaves the verified checkpoint available until the user chooses a source or saves another edit. Corruption recovery asks before restoring an earlier good point into a separate draft.
 
 ## Timings
 

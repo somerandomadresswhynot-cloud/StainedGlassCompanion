@@ -86,6 +86,7 @@ def pin_cut(data, target, revision, material=None):
     node, = selected_nodes(root, [target])
     identify(node)
     node.set(meta("source"), revision)
+    node.set(meta("role"), "glass")
     if material:
         node.set(meta("material"), material)
     return xml(root)
