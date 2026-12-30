@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<inkscape-extension xmlns="http://www.inkscape.org/namespace/inkscape/extension">
+  <name>Apply pending change</name>
+  <id>org.stainedglass.apply</id>
+  <param name="mode" type="string" gui-hidden="true">apply</param>
+  <param name="request" type="string" gui-text="Request ID"/>
+  <effect needs-live-preview="false">
+    <object-type>all</object-type>
+    <effects-menu><submenu name="Stained Glass"/></effects-menu>
+  </effect>
+  <script><command location="inx" interpreter="python">bridge.py</command></script>
+</inkscape-extension>
